@@ -6,7 +6,7 @@ require (
 	github.com/doug-martin/goqu/v9 v9.27.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/prometheus/client_golang v1.25.0
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
