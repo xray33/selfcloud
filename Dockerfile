@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 go build \
     -o /app/bin/selfcloud ./cmd/selfcloud
 
 # Final Runtime Stage (Go Backend Service)
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk upgrade --no-cache \
     && apk add --no-cache --upgrade ca-certificates ca-certificates-bundle tzdata \
