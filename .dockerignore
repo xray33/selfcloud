@@ -1,0 +1,28 @@
+# Git & agent metadata
+.git
+.gitignore
+.github
+.agents
+
+# Go build & test artifacts
+bin/
+coverage.out
+coverage.html
+
+# Local storage data
+data/
+
+# Web UI dependencies & build outputs (must not overwrite container node_modules)
+**/node_modules
+web/dist
+web/.vite
+
+# Deployment configs & private inventories
+deploy/
+
+# OS & local environment files
+.DS_Store
+*.log
+.env
+.env.*
+.go-version
