@@ -1,6 +1,6 @@
 module selfcloud
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/doug-martin/goqu/v9 v9.27.0
