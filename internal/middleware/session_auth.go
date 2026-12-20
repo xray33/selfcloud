@@ -2,15 +2,14 @@ package middleware
 
 import (
 	"context"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 
 	"selfcloud/internal/audit"
 	"selfcloud/internal/domain"
 	"selfcloud/internal/repository"
+	"selfcloud/internal/security"
 )
 
 const SessionCookieName = "selfcloud_session"
@@ -77,92 +76,26 @@ func RequireSessionAuthMiddleware(sessionRepo repository.SessionRepository, user
 
 // ValidateCSRF checks Origin / Referer for cookie-authenticated mutating requests.
 func ValidateCSRF(r *http.Request) bool {
-	switch r.Method {
-	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-	default:
-		return true
+	sessionCookie := ""
+	if cookie, err := r.Cookie(SessionCookieName); err == nil {
+		sessionCookie = cookie.Value
 	}
 
-	// Requests authenticated via Bearer token are not subject to browser CSRF.
-	authHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		return true
-	}
-
-	// If no session cookie is present, CSRF is not applicable here (will fail auth later).
-	cookie, err := r.Cookie(SessionCookieName)
-	if err != nil || cookie.Value == "" {
-		return true
-	}
-
-	// Reject cross-site requests signaled by modern browsers.
-	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
-		return false
-	}
-
-	origin := r.Header.Get("Origin")
-	if origin == "null" {
-		return false
-	}
-
-	targetHost := r.Host
 	trustedForwardedHost := ""
 	if IsProxyTrusted() {
 		trustedForwardedHost = r.Header.Get("X-Forwarded-Host")
 	}
 
-	if origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return isHostAllowed(u.Host, targetHost, trustedForwardedHost)
-	}
-
-	referer := r.Header.Get("Referer")
-	if referer != "" {
-		u, err := url.Parse(referer)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return isHostAllowed(u.Host, targetHost, trustedForwardedHost)
-	}
-
-	// Neither Origin nor Referer provided (e.g. non-browser HTTP clients like curl or Go tests).
-	return true
-}
-
-func isHostAllowed(sourceHost, targetHost, forwardedHost string) bool {
-	if strings.EqualFold(sourceHost, targetHost) {
-		return true
-	}
-	if forwardedHost != "" && strings.EqualFold(sourceHost, forwardedHost) {
-		return true
-	}
-
-	// Allow cross-port communication on loopback for local development (e.g. Vite on 5173, backend on 8080).
-	srcH, _, err := net.SplitHostPort(sourceHost)
-	if err != nil {
-		srcH = sourceHost
-	}
-	tgtH, _, err := net.SplitHostPort(targetHost)
-	if err != nil {
-		tgtH = targetHost
-	}
-	if isLoopback(srcH) && isLoopback(tgtH) {
-		return true
-	}
-
-	return false
-}
-
-func isLoopback(h string) bool {
-	h = strings.Trim(h, "[]")
-	if strings.EqualFold(h, "localhost") || strings.EqualFold(h, "127.0.0.1") || h == "::1" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	return security.ValidateCSRFInput(security.CSRFInput{
+		Method:               r.Method,
+		AuthHeader:           r.Header.Get("Authorization"),
+		SessionCookie:        sessionCookie,
+		SecFetchSite:         r.Header.Get("Sec-Fetch-Site"),
+		Origin:               r.Header.Get("Origin"),
+		Referer:              r.Header.Get("Referer"),
+		TargetHost:           r.Host,
+		TrustedForwardedHost: trustedForwardedHost,
+	})
 }
 
 // ExtractSessionToken extracts the session token from either the selfcloud_session cookie or the Authorization Bearer header.

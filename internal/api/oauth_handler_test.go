@@ -9,13 +9,17 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"selfcloud/internal/api"
 	"selfcloud/internal/domain"
 )
 
 type mockOAuthRepo struct {
+	mu     sync.Mutex
 	codes  map[string]*domain.OAuthAuthCode
 	tokens map[string]*domain.OAuthToken
 }
@@ -28,29 +32,44 @@ func newMockOAuthRepo() *mockOAuthRepo {
 }
 
 func (m *mockOAuthRepo) CreateAuthCode(ctx context.Context, code *domain.OAuthAuthCode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.codes[code.Code] = code
 	return nil
 }
 
 func (m *mockOAuthRepo) GetAuthCode(ctx context.Context, code string) (*domain.OAuthAuthCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.codes[code], nil
 }
 
-func (m *mockOAuthRepo) DeleteAuthCode(ctx context.Context, code string) error {
+func (m *mockOAuthRepo) DeleteAuthCode(ctx context.Context, code string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.codes[code]; !ok {
+		return false, nil
+	}
 	delete(m.codes, code)
-	return nil
+	return true, nil
 }
 
 func (m *mockOAuthRepo) CreateToken(ctx context.Context, token *domain.OAuthToken) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.tokens[token.AccessToken] = token
 	return nil
 }
 
 func (m *mockOAuthRepo) GetTokenByAccessToken(ctx context.Context, accessToken string) (*domain.OAuthToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.tokens[accessToken], nil
 }
 
 func (m *mockOAuthRepo) GetTokenByRefreshToken(ctx context.Context, refreshToken string) (*domain.OAuthToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, t := range m.tokens {
 		if t.RefreshToken == refreshToken {
 			return t, nil
@@ -59,12 +78,19 @@ func (m *mockOAuthRepo) GetTokenByRefreshToken(ctx context.Context, refreshToken
 	return nil, nil
 }
 
-func (m *mockOAuthRepo) DeleteTokenByAccessToken(ctx context.Context, accessToken string) error {
+func (m *mockOAuthRepo) DeleteTokenByAccessToken(ctx context.Context, accessToken string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tokens[accessToken]; !ok {
+		return false, nil
+	}
 	delete(m.tokens, accessToken)
-	return nil
+	return true, nil
 }
 
 func (m *mockOAuthRepo) DeleteTokensByUserID(ctx context.Context, userID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for k, t := range m.tokens {
 		if t.UserID == userID {
 			delete(m.tokens, k)
@@ -98,6 +124,7 @@ func (m *mockUserRepoForOAuth) ListAll(ctx context.Context) ([]*domain.User, err
 func (m *mockUserRepoForOAuth) Delete(ctx context.Context, username string) error    { return nil }
 
 type mockSessionRepoForOAuth struct {
+	mu       sync.Mutex
 	sessions map[string]*domain.Session
 }
 
@@ -106,13 +133,19 @@ func newMockSessionRepoForOAuth() *mockSessionRepoForOAuth {
 }
 
 func (m *mockSessionRepoForOAuth) Create(ctx context.Context, session *domain.Session) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.sessions[session.Token] = session
 	return nil
 }
 func (m *mockSessionRepoForOAuth) GetByToken(ctx context.Context, token string) (*domain.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.sessions[token], nil
 }
 func (m *mockSessionRepoForOAuth) DeleteByToken(ctx context.Context, token string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.sessions, token)
 	return nil
 }
@@ -488,4 +521,104 @@ func TestOAuth2AndroidMobileFlow(t *testing.T) {
 	if tokenData.AccessToken == "" || tokenData.TokenType != "Bearer" || tokenData.UserID != "androiduser" {
 		t.Fatalf("unexpected token response: %+v", tokenData)
 	}
+}
+
+func TestOAuth2ConcurrentSingleUseReplayProtection(t *testing.T) {
+	user := &domain.User{ID: 42, Username: "bob"}
+	oauthRepo := newMockOAuthRepo()
+	userRepo := &mockUserRepoForOAuth{user: user}
+	sessionRepo := newMockSessionRepoForOAuth()
+	handler := api.NewOAuthHandler(oauthRepo, userRepo, sessionRepo, nil)
+
+	const workers = 8
+	clientID := api.DefaultOwnCloudClientID
+	redirectURI := "http://127.0.0.1:54321"
+
+	t.Run("authorization code can only be redeemed once under concurrency", func(t *testing.T) {
+		_ = oauthRepo.CreateAuthCode(context.Background(), &domain.OAuthAuthCode{
+			Code:        "one-time-code",
+			ClientID:    clientID,
+			UserID:      user.ID,
+			RedirectURI: redirectURI,
+			ExpiresAt:   time.Now().Add(5 * time.Minute),
+			CreatedAt:   time.Now(),
+		})
+
+		var okCount, errCount atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				form := url.Values{
+					"grant_type":    {"authorization_code"},
+					"client_id":     {clientID},
+					"client_secret": {api.DefaultOwnCloudClientSecret},
+					"code":          {"one-time-code"},
+					"redirect_uri":  {redirectURI},
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/oauth2/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rec := httptest.NewRecorder()
+				handler.TokenHandler(rec, req)
+				if rec.Code == http.StatusOK {
+					okCount.Add(1)
+				} else {
+					errCount.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if okCount.Load() != 1 || errCount.Load() != workers-1 {
+			t.Fatalf("expected exactly 1 success and %d rejections, got %d ok / %d err", workers-1, okCount.Load(), errCount.Load())
+		}
+	})
+
+	t.Run("refresh token can only be rotated once under concurrency", func(t *testing.T) {
+		_ = oauthRepo.CreateToken(context.Background(), &domain.OAuthToken{
+			ClientID:              clientID,
+			UserID:                user.ID,
+			AccessToken:           "old-access-token",
+			RefreshToken:          "one-time-refresh-token",
+			AccessTokenExpiresAt:  time.Now().Add(time.Hour),
+			RefreshTokenExpiresAt: time.Now().Add(24 * time.Hour),
+			CreatedAt:             time.Now(),
+		})
+
+		var okCount, errCount atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				form := url.Values{
+					"grant_type":    {"refresh_token"},
+					"client_id":     {clientID},
+					"client_secret": {api.DefaultOwnCloudClientSecret},
+					"refresh_token": {"one-time-refresh-token"},
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/oauth2/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rec := httptest.NewRecorder()
+				handler.TokenHandler(rec, req)
+				if rec.Code == http.StatusOK {
+					okCount.Add(1)
+				} else {
+					errCount.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if okCount.Load() != 1 || errCount.Load() != workers-1 {
+			t.Fatalf("expected exactly 1 success and %d rejections, got %d ok / %d err", workers-1, okCount.Load(), errCount.Load())
+		}
+	})
 }

@@ -16,12 +16,12 @@ import (
 type OAuthRepository interface {
 	CreateAuthCode(ctx context.Context, code *domain.OAuthAuthCode) error
 	GetAuthCode(ctx context.Context, code string) (*domain.OAuthAuthCode, error)
-	DeleteAuthCode(ctx context.Context, code string) error
+	DeleteAuthCode(ctx context.Context, code string) (bool, error)
 
 	CreateToken(ctx context.Context, token *domain.OAuthToken) error
 	GetTokenByAccessToken(ctx context.Context, accessToken string) (*domain.OAuthToken, error)
 	GetTokenByRefreshToken(ctx context.Context, refreshToken string) (*domain.OAuthToken, error)
-	DeleteTokenByAccessToken(ctx context.Context, accessToken string) error
+	DeleteTokenByAccessToken(ctx context.Context, accessToken string) (bool, error)
 	DeleteTokensByUserID(ctx context.Context, userID int64) error
 }
 
@@ -84,20 +84,26 @@ func (r *oauthRepo) GetAuthCode(ctx context.Context, code string) (*domain.OAuth
 	return c, nil
 }
 
-func (r *oauthRepo) DeleteAuthCode(ctx context.Context, code string) error {
+func (r *oauthRepo) DeleteAuthCode(ctx context.Context, code string) (bool, error) {
 	query, args, err := dialect.Delete("oauth_auth_codes").
 		Where(goqu.Ex{"code": code}).
 		ToSQL()
 
 	if err != nil {
-		return fmt.Errorf("failed to build SQL for DeleteAuthCode: %w", err)
+		return false, fmt.Errorf("failed to build SQL for DeleteAuthCode: %w", err)
 	}
 
-	if _, err := r.db.ExecContext(ctx, query, args...); err != nil {
-		return fmt.Errorf("failed to delete auth code: %w", err)
+	res, err := r.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("failed to delete auth code: %w", err)
 	}
 
-	return nil
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect deleted auth code count: %w", err)
+	}
+
+	return affected > 0, nil
 }
 
 func (r *oauthRepo) CreateToken(ctx context.Context, token *domain.OAuthToken) error {
@@ -155,20 +161,26 @@ func (r *oauthRepo) getTokenWhere(ctx context.Context, where goqu.Ex) (*domain.O
 	return t, nil
 }
 
-func (r *oauthRepo) deleteTokensWhere(ctx context.Context, where goqu.Ex) error {
+func (r *oauthRepo) deleteTokensWhere(ctx context.Context, where goqu.Ex) (int64, error) {
 	query, args, err := dialect.Delete("oauth_tokens").
 		Where(where).
 		ToSQL()
 
 	if err != nil {
-		return fmt.Errorf("failed to build SQL for delete oauth tokens: %w", err)
+		return 0, fmt.Errorf("failed to build SQL for delete oauth tokens: %w", err)
 	}
 
-	if _, err := r.db.ExecContext(ctx, query, args...); err != nil {
-		return fmt.Errorf("failed to delete oauth tokens: %w", err)
+	res, err := r.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete oauth tokens: %w", err)
 	}
 
-	return nil
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to inspect deleted oauth tokens count: %w", err)
+	}
+
+	return affected, nil
 }
 
 func (r *oauthRepo) GetTokenByAccessToken(ctx context.Context, accessToken string) (*domain.OAuthToken, error) {
@@ -179,10 +191,12 @@ func (r *oauthRepo) GetTokenByRefreshToken(ctx context.Context, refreshToken str
 	return r.getTokenWhere(ctx, goqu.Ex{"refresh_token": refreshToken})
 }
 
-func (r *oauthRepo) DeleteTokenByAccessToken(ctx context.Context, accessToken string) error {
-	return r.deleteTokensWhere(ctx, goqu.Ex{"access_token": accessToken})
+func (r *oauthRepo) DeleteTokenByAccessToken(ctx context.Context, accessToken string) (bool, error) {
+	affected, err := r.deleteTokensWhere(ctx, goqu.Ex{"access_token": accessToken})
+	return affected > 0, err
 }
 
 func (r *oauthRepo) DeleteTokensByUserID(ctx context.Context, userID int64) error {
-	return r.deleteTokensWhere(ctx, goqu.Ex{colUserID: userID})
+	_, err := r.deleteTokensWhere(ctx, goqu.Ex{colUserID: userID})
+	return err
 }

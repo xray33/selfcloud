@@ -6,7 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"selfcloud/internal/security"
 )
 
 type Storage interface {
@@ -35,28 +36,9 @@ func NewLocalStorage(baseDir string) (Storage, error) {
 }
 
 func (s *localStorage) resolvePath(username, relPath string) (string, error) {
-	if username == "" || strings.Contains(username, "..") || strings.ContainsAny(username, `/\`) {
-		return "", fmt.Errorf("invalid username: %s", username)
-	}
-
-	for _, part := range strings.FieldsFunc(relPath, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
-		if part == ".." || strings.TrimSpace(part) == ".." {
-			return "", fmt.Errorf("directory traversal attempt detected: %s", relPath)
-		}
-	}
-
-	cleanRel := filepath.Clean(relPath)
-	cleanRel = strings.TrimPrefix(cleanRel, "/")
-	cleanRel = strings.TrimPrefix(cleanRel, `\`)
-
-	userDir := filepath.Clean(filepath.Join(s.baseDir, username))
-	fullPath := filepath.Clean(filepath.Join(userDir, cleanRel))
-
-	userDirSep := userDir + string(filepath.Separator)
-	if fullPath != userDir && !strings.HasPrefix(fullPath, userDirSep) {
-		return "", fmt.Errorf("directory traversal attempt detected: %s", relPath)
+	userDir, fullPath, err := security.ResolveLexicalPath(s.baseDir, username, relPath, string(filepath.Separator))
+	if err != nil {
+		return "", err
 	}
 
 	if err := checkSymlinkEscape(userDir, fullPath); err != nil {
@@ -86,7 +68,7 @@ func checkSymlinkEscape(userDir, fullPath string) error {
 	if err != nil {
 		return err
 	}
-	realUserDirSep := realUserDir + string(filepath.Separator)
+	sep := string(filepath.Separator)
 
 	curr := fullPath
 	for {
@@ -96,7 +78,7 @@ func checkSymlinkEscape(userDir, fullPath string) error {
 			if evalErr != nil {
 				return fmt.Errorf("symlink resolution failed: %w", evalErr)
 			}
-			if realCurr != realUserDir && !strings.HasPrefix(realCurr, realUserDirSep) {
+			if !security.IsPathContained(realUserDir, realCurr, sep) {
 				return errors.New("symlink traversal attempt detected: target resolves outside user storage root")
 			}
 			break
