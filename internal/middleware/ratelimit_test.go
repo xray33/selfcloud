@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -94,5 +95,18 @@ func TestIPRateLimiter(t *testing.T) {
 				t.Fatalf("expected 200 when disabled, got %d", rec.Code)
 			}
 		}
+	})
+
+	t.Run("concurrent Close does not panic", func(t *testing.T) {
+		limiter := NewIPRateLimiter(5, 1*time.Second)
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				limiter.Close()
+			}()
+		}
+		wg.Wait()
 	})
 }

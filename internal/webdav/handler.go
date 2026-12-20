@@ -11,6 +11,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"selfcloud/internal/audit"
@@ -23,6 +24,8 @@ import (
 	"selfcloud/internal/storage"
 )
 
+const userLockStripes = 64
+
 // WebDAVHandler handles all WebDAV protocol methods for ownCloud-compatible sync clients.
 type WebDAVHandler struct {
 	transactor    repository.Transactor
@@ -31,6 +34,13 @@ type WebDAVHandler struct {
 	logger        *slog.Logger
 	maxUploadSize int64
 	wwwAuthHeader string
+	userLocks     [userLockStripes]sync.Mutex
+}
+
+func (h *WebDAVHandler) lockUserMutation(userID int64) func() {
+	idx := uint64(userID) % userLockStripes
+	h.userLocks[idx].Lock()
+	return h.userLocks[idx].Unlock
 }
 
 func NewWebDAVHandler(transactor repository.Transactor, nodeRepo repository.NodeRepository, blobStore storage.Storage, logger *slog.Logger) *WebDAVHandler {
@@ -348,6 +358,9 @@ func (*WebDAVHandler) recordPutAudit(ctx context.Context, user *domain.User, rel
 }
 
 func (h *WebDAVHandler) handlePut(w http.ResponseWriter, r *http.Request, user *domain.User, relPath string) {
+	unlock := h.lockUserMutation(user.ID)
+	defer unlock()
+
 	mtime := parsePutMTime(r)
 
 	if err := pathutil.ValidatePathLength(relPath); err != nil {
@@ -409,6 +422,9 @@ func (h *WebDAVHandler) deleteNodeMetadata(ctx context.Context, userID int64, re
 }
 
 func (h *WebDAVHandler) handleDelete(w http.ResponseWriter, r *http.Request, user *domain.User, relPath string) {
+	unlock := h.lockUserMutation(user.ID)
+	defer unlock()
+
 	node, err := h.nodeRepo.GetByPath(r.Context(), user.ID, relPath)
 	if err != nil || node == nil {
 		audit.RecordFailure(r.Context(), "node_delete", relPath,
@@ -460,6 +476,9 @@ func (h *WebDAVHandler) handleDelete(w http.ResponseWriter, r *http.Request, use
 }
 
 func (h *WebDAVHandler) handleMkcol(w http.ResponseWriter, r *http.Request, user *domain.User, relPath string) {
+	unlock := h.lockUserMutation(user.ID)
+	defer unlock()
+
 	if err := pathutil.ValidatePathLength(relPath); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -560,6 +579,9 @@ func resolveDestinationHeader(w http.ResponseWriter, r *http.Request, username s
 }
 
 func (h *WebDAVHandler) handleMove(w http.ResponseWriter, r *http.Request, user *domain.User, relPath string) {
+	unlock := h.lockUserMutation(user.ID)
+	defer unlock()
+
 	destRelPath, ok := resolveDestinationHeader(w, r, user.Username)
 	if !ok {
 		return
@@ -675,6 +697,9 @@ func (h *WebDAVHandler) persistCopiedFileNode(
 }
 
 func (h *WebDAVHandler) handleCopy(w http.ResponseWriter, r *http.Request, user *domain.User, relPath string) {
+	unlock := h.lockUserMutation(user.ID)
+	defer unlock()
+
 	destRelPath, ok := resolveDestinationHeader(w, r, user.Username)
 	if !ok {
 		return

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -580,4 +581,59 @@ func TestWebDAVHandlerGetAndRange(t *testing.T) {
 		}
 		errRepo.updateErr = nil
 	})
+}
+
+func TestWebDAVConcurrentPutDeleteConsistency(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "selfcloud_webdav_concurrent_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	st, err := storage.NewLocalStorage(tempDir)
+	if err != nil {
+		t.Fatalf("failed to init storage: %v", err)
+	}
+
+	repo := newMockNodeRepo()
+	user := &domain.User{ID: 7, Username: "carol"}
+	handler := NewWebDAVHandler(&mockTransactor{repo: repo}, repo, st, slog.Default())
+
+	withUser := func(req *http.Request) *http.Request {
+		return req.WithContext(context.WithValue(req.Context(), middleware.UserObjKey, user))
+	}
+
+	const iterations = 20
+	for i := range iterations {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		start := make(chan struct{})
+
+		go func() {
+			defer wg.Done()
+			<-start
+			body := fmt.Sprintf("version-%d", i)
+			req := withUser(httptest.NewRequest(http.MethodPut, "/remote.php/webdav/race.txt", strings.NewReader(body)))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			req := withUser(httptest.NewRequest(http.MethodDelete, "/remote.php/webdav/race.txt", nil))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		// Quiescent invariant: DB metadata and disk blob must agree (no dangling DB row or orphaned blob).
+		node, _ := repo.GetByPath(context.Background(), user.ID, "/race.txt")
+		onDisk := st.Exists(user.Username, "/race.txt")
+		if (node != nil) != onDisk {
+			t.Fatalf("iteration %d: disk/DB divergence: nodeExists=%v, onDisk=%v", i, node != nil, onDisk)
+		}
+	}
 }

@@ -119,6 +119,8 @@ func TestLocalStorageDirectoryTraversal(t *testing.T) {
 		"../testuser",
 		"user/sub",
 		"user\\sub",
+		".",
+		"..",
 		"",
 	}
 	for _, badUser := range badUsers {

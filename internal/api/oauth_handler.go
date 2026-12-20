@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,20 +20,21 @@ import (
 	"selfcloud/internal/domain"
 	"selfcloud/internal/middleware"
 	"selfcloud/internal/repository"
+	"selfcloud/internal/security"
 )
 
 const (
 	// DefaultOwnCloudClientID and DefaultOwnCloudClientSecret match ownCloud Desktop Client defaults.
-	DefaultOwnCloudClientID     = "xdXOt13JKxym1B1QcEncf2XDkLAexMBFwiT9j6EfhhHFJhs2KM9jbjTmf8JBXE69"
-	DefaultOwnCloudClientSecret = "UBntmLjC2yYCeHwsyj73Uwo9TAaecAetRwMw0xYcvNL9yRdLSUi0hUAHfvCHFeFh"
+	DefaultOwnCloudClientID     = security.DefaultOwnCloudClientID
+	DefaultOwnCloudClientSecret = security.DefaultOwnCloudClientSecret
 
 	// Android client defaults
-	AndroidOwnCloudClientID     = "e4rAsNUSIUs0lF4nbv9FmCeUkTlV9GdgTLDH1b5uie7syb90SzEVrbN7HIpmWJeD"
-	AndroidOwnCloudClientSecret = "dInFYGV33xKzhbRmpqQltYNdfLdJIfJ9L5ISoKhNoT9qZftpdWSP71VrpGR9pmoD"
+	AndroidOwnCloudClientID     = security.AndroidOwnCloudClientID
+	AndroidOwnCloudClientSecret = security.AndroidOwnCloudClientSecret
 
 	// iOS client defaults
-	IOSOwnCloudClientID     = "mxd5OQDk6es5LzOzRvidJNfXLUZS2oN3oUFeXPP8LpPrhx3UroJFduGEYIBOxkY1"
-	IOSOwnCloudClientSecret = "KFeFWWEZO9TkisIQzR3fo7hfiMXlOpaqP8CFuTbSHzV1TUuGECglPxpiVKJfOXIx"
+	IOSOwnCloudClientID     = security.IOSOwnCloudClientID
+	IOSOwnCloudClientSecret = security.IOSOwnCloudClientSecret
 
 	DefaultAccessTokenTTL  = 24 * time.Hour
 	DefaultRefreshTokenTTL = 30 * 24 * time.Hour
@@ -330,7 +330,7 @@ func (h *OAuthHandler) TokenHandler(w http.ResponseWriter, r *http.Request) {
 	grantType := r.FormValue("grant_type")
 	clientID, clientSecret := h.extractClientCredentials(r)
 
-	if !h.validateClientSecret(clientID, clientSecret) {
+	if !validateClientSecret(clientID, clientSecret) {
 		h.writeOAuthError(w, "invalid_client", "Client authentication failed", http.StatusUnauthorized)
 		return
 	}
@@ -361,8 +361,12 @@ func (h *OAuthHandler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *ht
 		return
 	}
 
-	// Always delete auth code on attempt to prevent replay
-	_ = h.oauthRepo.DeleteAuthCode(r.Context(), code)
+	// Atomically consume auth code; only the caller that actually deleted the row may proceed.
+	deleted, err := h.oauthRepo.DeleteAuthCode(r.Context(), code)
+	if err != nil || !deleted {
+		h.writeOAuthError(w, "invalid_grant", "Invalid or expired authorization code", http.StatusBadRequest)
+		return
+	}
 
 	if authCode.IsExpired() {
 		h.writeOAuthError(w, "invalid_grant", "Authorization code has expired", http.StatusBadRequest)
@@ -409,7 +413,7 @@ func (h *OAuthHandler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Re
 	}
 
 	if tok.IsRefreshTokenExpired() {
-		_ = h.oauthRepo.DeleteTokenByAccessToken(r.Context(), tok.AccessToken)
+		_, _ = h.oauthRepo.DeleteTokenByAccessToken(r.Context(), tok.AccessToken)
 		_ = h.sessionRepo.DeleteByToken(r.Context(), tok.AccessToken)
 		h.writeOAuthError(w, "invalid_grant", "Refresh token has expired", http.StatusBadRequest)
 		return
@@ -420,8 +424,12 @@ func (h *OAuthHandler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Revoke old tokens before issuing new pair
-	_ = h.oauthRepo.DeleteTokenByAccessToken(r.Context(), tok.AccessToken)
+	// Atomically revoke old token; only the single caller that deleted it may issue a new pair.
+	deleted, err := h.oauthRepo.DeleteTokenByAccessToken(r.Context(), tok.AccessToken)
+	if err != nil || !deleted {
+		h.writeOAuthError(w, "invalid_grant", "Invalid refresh token", http.StatusBadRequest)
+		return
+	}
 	_ = h.sessionRepo.DeleteByToken(r.Context(), tok.AccessToken)
 
 	h.issueTokens(w, r, tok.UserID, clientID, "openid offline_access email profile")
@@ -489,53 +497,12 @@ func (*OAuthHandler) validateClient(clientID string) bool {
 	return clientID != ""
 }
 
-func (*OAuthHandler) validateClientSecret(clientID, clientSecret string) bool {
-	switch clientID {
-	case DefaultOwnCloudClientID:
-		if clientSecret == "" || clientSecret == DefaultOwnCloudClientSecret {
-			return true
-		}
-	case AndroidOwnCloudClientID:
-		if clientSecret == "" || clientSecret == AndroidOwnCloudClientSecret {
-			return true
-		}
-	case IOSOwnCloudClientID:
-		if clientSecret == "" || clientSecret == IOSOwnCloudClientSecret {
-			return true
-		}
-	default:
-		return true
-	}
-	return false
+func validateClientSecret(clientID, clientSecret string) bool {
+	return security.ValidateClientSecret(clientID, clientSecret)
 }
 
 func validateRedirectURI(rawURL string) bool {
-	if rawURL == "" {
-		return false
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-
-	// Mobile clients use custom schemes (e.g. oc://android.owncloud.com, oc://ios.owncloud.com)
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == "oc" || scheme == "owncloud" {
-		return true
-	}
-
-	// Native desktop apps per RFC 8252 use loopback with dynamic port
-	hostname := u.Hostname()
-	if strings.EqualFold(hostname, "localhost") || hostname == "127.0.0.1" || hostname == "::1" {
-		return scheme == schemeHTTP || scheme == schemeHTTPS
-	}
-
-	ip := net.ParseIP(hostname)
-	if ip != nil && ip.IsLoopback() {
-		return scheme == schemeHTTP || scheme == schemeHTTPS
-	}
-
-	return false
+	return security.ValidateRedirectURI(rawURL)
 }
 
 func getClientDisplayName(clientID string) string {

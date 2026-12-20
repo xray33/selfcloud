@@ -14,11 +14,12 @@ type ipRecord struct {
 
 // IPRateLimiter tracks request counts per IP within a sliding time window.
 type IPRateLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	records map[string]*ipRecord
-	stopCh  chan struct{}
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	records   map[string]*ipRecord
+	stopCh    chan struct{}
+	closeOnce sync.Once
 }
 
 // NewIPRateLimiter creates a new rate limiter allowing up to limit requests per window per IP.
@@ -36,13 +37,11 @@ func NewIPRateLimiter(limit int, window time.Duration) *IPRateLimiter {
 	return rl
 }
 
-// Close stops the background cleanup goroutine.
+// Close stops the background cleanup goroutine. It is safe to call concurrently.
 func (rl *IPRateLimiter) Close() {
-	select {
-	case <-rl.stopCh:
-	default:
+	rl.closeOnce.Do(func() {
 		close(rl.stopCh)
-	}
+	})
 }
 
 func (rl *IPRateLimiter) cleanupLoop() {
