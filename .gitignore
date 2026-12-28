@@ -2,6 +2,7 @@
 bin/
 coverage.out
 coverage.html
+junit.xml
 
 # Local storage data
 data/

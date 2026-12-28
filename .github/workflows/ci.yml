@@ -61,11 +61,30 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      - name: Install gotestsum
+        run: |
+          go install gotest.tools/gotestsum@latest
+
       - name: Run Unit & Functional Tests
         env:
           DB_DSN: "selfcloud:selfcloud_pass@tcp(127.0.0.1:3306)/selfcloud?parseTime=true"
         run: |
-          go test -v -race -coverpkg=./internal/... -coverprofile=coverage.out ./...
+          gotestsum --format testname --junitfile junit.xml -- -race -coverpkg=./internal/... -coverprofile=coverage.out ./...
+
+      - name: Publish Test Summary
+        uses: test-summary/action@v2
+        if: always()
+        with:
+          paths: junit.xml
+          show: all
+
+      - name: Upload JUnit Test Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-junit-report
+          path: junit.xml
+          if-no-files-found: ignore
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
