@@ -35,6 +35,7 @@ func TestIndexerReindexUser(t *testing.T) {
 	ctx := context.Background()
 	userRepo := repository.NewUserRepository(sqlDB)
 	nodeRepo := repository.NewNodeRepository(sqlDB)
+	shareRepo := repository.NewShareRepository(sqlDB)
 
 	testUsername := "indexer_test_user"
 	_ = userRepo.Delete(ctx, testUsername)
@@ -71,7 +72,7 @@ func TestIndexerReindexUser(t *testing.T) {
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	idx := indexer.New(nodeRepo, tempDir, logger, false)
+	idx := indexer.New(nodeRepo, tempDir, logger, false).WithShareRepo(shareRepo)
 
 	// 1. ReindexUser creates missing folder1 and file.txt in DB
 	stats, err := idx.ReindexUser(ctx, testUser, true)
@@ -92,6 +93,18 @@ func TestIndexerReindexUser(t *testing.T) {
 		t.Fatalf("expected /folder1/file.txt in DB, got %v (err: %v)", fileNode, err)
 	}
 
+	// Create a share for the file before removing it from disk to verify orphan share revocation
+	orphanShare := &domain.Share{
+		Token:     "indexer_orphan_share_token",
+		UserID:    testUser.ID,
+		Path:      "/folder1/file.txt",
+		IsDir:     false,
+		CreatedAt: time.Now(),
+	}
+	if err := shareRepo.Create(ctx, orphanShare); err != nil {
+		t.Fatalf("Create share failed: %v", err)
+	}
+
 	// 2. Remove file from disk and run reindexer with removeOrphans=true
 	_ = os.Remove(testFilePath)
 	stats2, err := idx.ReindexUser(ctx, testUser, true)
@@ -102,10 +115,13 @@ func TestIndexerReindexUser(t *testing.T) {
 		t.Errorf("expected at least 1 orphan deleted, got %d", stats2.Deleted)
 	}
 
-	// Verify orphan is gone from DB
+	// Verify orphan is gone from DB and its share was revoked
 	orphanNode, _ := nodeRepo.GetByPath(ctx, testUser.ID, "/folder1/file.txt")
 	if orphanNode != nil {
 		t.Errorf("expected orphan node to be deleted from DB, found: %v", orphanNode)
+	}
+	if staleShare, _ := shareRepo.GetByToken(ctx, "indexer_orphan_share_token"); staleShare != nil {
+		t.Errorf("expected share for orphan file to be revoked, found: %+v", staleShare)
 	}
 }
 

@@ -329,9 +329,62 @@ func TestRepositoryOperations(t *testing.T) {
 		t.Errorf("ListAll failed: %v", err)
 	}
 
-	// 7. Delete Share directly
+	// 7. Delete Share directly & test Directory Share + DeleteByPath / DeleteByPrefix
 	if err := repos.Shares.DeleteByToken(ctx, "share_token_repo_test", fetchedUser.ID); err != nil {
 		t.Errorf("DeleteByToken share failed: %v", err)
+	}
+
+	dirShare := &domain.Share{
+		Token:          "share_dir_recursive",
+		UserID:         fetchedUser.ID,
+		Path:           "/dir_100%",
+		IsDir:          true,
+		IncludeSubdirs: true,
+		CreatedAt:      time.Now(),
+	}
+	nestedShare := &domain.Share{
+		Token:          "share_dir_nested_file",
+		UserID:         fetchedUser.ID,
+		Path:           "/dir_100%/sub/file.txt",
+		IsDir:          false,
+		IncludeSubdirs: false,
+		CreatedAt:      time.Now(),
+	}
+	siblingShare := &domain.Share{
+		Token:          "share_dir_sibling",
+		UserID:         fetchedUser.ID,
+		Path:           "/dirX100%/other.txt",
+		IsDir:          false,
+		IncludeSubdirs: false,
+		CreatedAt:      time.Now(),
+	}
+	for _, s := range []*domain.Share{dirShare, nestedShare, siblingShare} {
+		if err := repos.Shares.Create(ctx, s); err != nil {
+			t.Fatalf("Create share %s failed: %v", s.Token, err)
+		}
+	}
+
+	fetchedDirShare, err := repos.Shares.GetByToken(ctx, "share_dir_recursive")
+	if err != nil || fetchedDirShare == nil || !fetchedDirShare.IncludeSubdirs {
+		t.Fatalf("expected IncludeSubdirs=true on fetchedDirShare, got %+v (err: %v)", fetchedDirShare, err)
+	}
+
+	// DeleteByPrefix must delete /dir_100% and /dir_100%/sub/file.txt, but NOT /dirX100%/other.txt
+	deletedShares, err := repos.Shares.DeleteByPrefix(ctx, fetchedUser.ID, "/dir_100%")
+	if err != nil {
+		t.Fatalf("DeleteByPrefix shares failed: %v", err)
+	}
+	if deletedShares != 2 {
+		t.Errorf("expected 2 shares deleted by prefix, got %d", deletedShares)
+	}
+	if s, _ := repos.Shares.GetByToken(ctx, "share_dir_sibling"); s == nil {
+		t.Errorf("expected sibling share /dirX100%%/other.txt to remain untouched")
+	}
+
+	// DeleteByPath removes the remaining sibling share
+	deletedOne, err := repos.Shares.DeleteByPath(ctx, fetchedUser.ID, "/dirX100%/other.txt")
+	if err != nil || deletedOne != 1 {
+		t.Errorf("expected DeleteByPath to delete 1 share, got %d (err: %v)", deletedOne, err)
 	}
 
 	// 8. Clean up user cascades

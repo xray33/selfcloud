@@ -230,6 +230,7 @@ func cmdReindex(args []string) error {
 
 	userRepo := repository.NewUserRepository(sqlDB)
 	nodeRepo := repository.NewNodeRepository(sqlDB)
+	shareRepo := repository.NewShareRepository(sqlDB)
 	ctx := context.Background()
 
 	if flags.dryRun {
@@ -241,7 +242,7 @@ func cmdReindex(args []string) error {
 		return err
 	}
 
-	idx := indexer.New(nodeRepo, cfg.StorageDir, logger, flags.dryRun)
+	idx := indexer.New(nodeRepo, cfg.StorageDir, logger, flags.dryRun).WithShareRepo(shareRepo)
 	return reindexAllUsers(ctx, idx, users, flags.removeOrphans, flags.dryRun, logger)
 }
 
@@ -759,6 +760,7 @@ func registerAPIRoutes(
 	mux.Handle("POST /api/v1/shares", sessionAuth(http.HandlerFunc(sharesHandler.CreateShareHandler)))
 	mux.Handle("GET /api/v1/shares", sessionAuth(http.HandlerFunc(sharesHandler.ListSharesHandler)))
 	mux.Handle("DELETE /api/v1/shares", sessionAuth(http.HandlerFunc(sharesHandler.RevokeShareHandler)))
+	mux.HandleFunc("GET /api/v1/public/shares/files", sharesHandler.PublicShareFilesHandler)
 	mux.HandleFunc("GET /api/v1/public/shares/download", sharesHandler.PublicShareDownloadHandler)
 	mux.HandleFunc("GET /api/v1/public/shares", sharesHandler.PublicShareInfoHandler)
 	mux.HandleFunc("GET /s/", func(w http.ResponseWriter, r *http.Request) {

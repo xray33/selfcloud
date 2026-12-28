@@ -30,6 +30,7 @@ type Stats struct {
 // Reindexer reconciles the filesystem with the database for a given user.
 type Reindexer struct {
 	nodeRepo   repository.NodeRepository
+	shareRepo  repository.ShareRepository
 	storageDir string
 	logger     *slog.Logger
 	dryRun     bool
@@ -43,6 +44,12 @@ func New(nodeRepo repository.NodeRepository, storageDir string, logger *slog.Log
 		logger:     logger,
 		dryRun:     dryRun,
 	}
+}
+
+// WithShareRepo configures an optional ShareRepository so orphan cleanup also revokes stale shares.
+func (r *Reindexer) WithShareRepo(shareRepo repository.ShareRepository) *Reindexer {
+	r.shareRepo = shareRepo
+	return r
 }
 
 // ReindexUser walks the storage directory for a user and syncs nodes into the DB.
@@ -270,7 +277,7 @@ type orphanPruner struct {
 
 func (p *orphanPruner) processChild(child *domain.Node) error {
 	if _, onDisk := p.diskPaths[child.Path]; !onDisk {
-		p.r.deleteOrphanNode(p.ctx, p.user.ID, child.Path)
+		p.r.deleteOrphanNode(p.ctx, p.user.ID, child.Path, child.IsDir)
 		p.count++
 		return nil
 	}
@@ -301,7 +308,7 @@ func (p *orphanPruner) walk(parentPath string) error {
 	return nil
 }
 
-func (r *Reindexer) deleteOrphanNode(ctx context.Context, userID int64, childPath string) {
+func (r *Reindexer) deleteOrphanNode(ctx context.Context, userID int64, childPath string, isDir bool) {
 	r.logger.Info("Removing orphan DB node",
 		slog.String("path", childPath),
 		slog.Bool("dry_run", r.dryRun),
@@ -309,8 +316,34 @@ func (r *Reindexer) deleteOrphanNode(ctx context.Context, userID int64, childPat
 	if r.dryRun {
 		return
 	}
-	if err := r.nodeRepo.Delete(ctx, userID, childPath); err != nil {
+	var err error
+	if isDir {
+		err = r.nodeRepo.DeletePrefix(ctx, userID, childPath)
+	} else {
+		err = r.nodeRepo.Delete(ctx, userID, childPath)
+	}
+	if err != nil {
 		r.logger.Error("Failed to delete orphan node",
+			slog.String("path", childPath),
+			slog.Any("error", err),
+		)
+		return
+	}
+	r.revokeOrphanShares(ctx, userID, childPath, isDir)
+}
+
+func (r *Reindexer) revokeOrphanShares(ctx context.Context, userID int64, childPath string, isDir bool) {
+	if r.shareRepo == nil {
+		return
+	}
+	var err error
+	if isDir {
+		_, err = r.shareRepo.DeleteByPrefix(ctx, userID, childPath)
+	} else {
+		_, err = r.shareRepo.DeleteByPath(ctx, userID, childPath)
+	}
+	if err != nil {
+		r.logger.Error("Failed to revoke shares for orphan node",
 			slog.String("path", childPath),
 			slog.Any("error", err),
 		)
