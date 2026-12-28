@@ -630,15 +630,32 @@ func TestDirectoryShareAndAutoRevocationWorkflow(t *testing.T) {
 	defer cleanup()
 
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
+	client := server.Client()
+	client.Jar = jar
 	anonClient := &http.Client{}
 
 	// Login
-	loginResp, err := client.Post(server.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"username":"testuser","password":"testpassword"}`))
+	loginResp, err := client.Post(server.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"admin"}`))
 	if err != nil || loginResp.StatusCode != http.StatusOK {
-		t.Fatalf("login failed: %v", err)
+		t.Fatalf("login failed: %v, status: %d", err, loginResp.StatusCode)
 	}
 	loginResp.Body.Close()
+
+	// Clean up any leftover test directories from prior runs
+	for _, stale := range []string{"/shared_root", "/shared_renamed"} {
+		delReq, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/files?path="+stale, nil)
+		if delResp, delErr := client.Do(delReq); delErr == nil {
+			delResp.Body.Close()
+		}
+	}
+	defer func() {
+		for _, stale := range []string{"/shared_root", "/shared_renamed"} {
+			delReq, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/files?path="+stale, nil)
+			if delResp, delErr := client.Do(delReq); delErr == nil {
+				delResp.Body.Close()
+			}
+		}
+	}()
 
 	// Create directory structure: /shared_root/top.txt and /shared_root/nested/secret.txt
 	for _, dirPath := range []string{"/shared_root", "/shared_root/nested"} {
