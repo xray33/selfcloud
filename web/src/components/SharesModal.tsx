@@ -71,7 +71,7 @@ export const SharesModal: React.FC<SharesModalProps> = ({ isOpen, onClose, onSha
             </div>
             <div>
               <h2 className="text-lg font-bold text-slate-100">Active Shared Links</h2>
-              <p className="text-xs text-slate-400">Manage all public download links created for your files and folders</p>
+              <p className="text-xs text-slate-400">Manage all public links created for your files and folders</p>
             </div>
           </div>
           <button
@@ -119,10 +119,21 @@ export const SharesModal: React.FC<SharesModalProps> = ({ isOpen, onClose, onSha
                 >
                   {/* File / Folder Info */}
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-xs font-semibold px-2 py-0.5 bg-purple-500/10 text-purple-400 border border-purple-500/20 rounded-md">
+                    <div className="flex items-center flex-wrap gap-1.5">
+                      <span className="text-xs font-semibold px-2 py-0.5 bg-purple-500/10 text-purple-400 border border-purple-500/20 rounded-md shrink-0">
                         {share.is_dir ? 'Folder' : 'File'}
                       </span>
+                      {share.is_dir && (
+                        <span
+                          className={`text-[11px] font-medium px-2 py-0.5 rounded-md border shrink-0 ${
+                            share.include_subdirs
+                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                              : 'bg-slate-800 text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          {share.include_subdirs ? 'With subdirectories' : 'Files only'}
+                        </span>
+                      )}
                       <span className="text-sm font-semibold text-slate-200 truncate">{share.path}</span>
                     </div>
                     <div className="flex items-center space-x-2 mt-1.5 text-xs text-slate-500 font-mono truncate">
@@ -156,7 +167,7 @@ export const SharesModal: React.FC<SharesModalProps> = ({ isOpen, onClose, onSha
                       onClick={() => handleRevoke(share.token)}
                       disabled={isRevoking}
                       className="p-2 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-xl transition-colors disabled:opacity-50"
-                      title="Revoke shared link"
+                      title="Stop sharing"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

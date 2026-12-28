@@ -1,24 +1,29 @@
 import React from 'react'
-import { Upload, FolderPlus, Download, Search, Trash2 } from 'lucide-react'
+import { Upload, FolderPlus, Download, Search, Trash2, Share2 } from 'lucide-react'
 
 interface ActionToolbarProps {
   currentPath: string
   searchQuery: string
   selectedCount: number
+  isCurrentDirShared?: boolean
   onSearchChange: (query: string) => void
   onUploadClick: () => void
   onMkdirClick: () => void
   onDownloadZipClick: () => void
+  onShareFolderClick?: () => void
   onDeleteSelectedClick?: () => void
 }
 
 export const ActionToolbar: React.FC<ActionToolbarProps> = ({
+  currentPath,
   searchQuery,
   selectedCount,
+  isCurrentDirShared,
   onSearchChange,
   onUploadClick,
   onMkdirClick,
   onDownloadZipClick,
+  onShareFolderClick,
   onDeleteSelectedClick,
 }) => {
   return (
@@ -44,6 +49,21 @@ export const ActionToolbar: React.FC<ActionToolbarProps> = ({
           >
             <Trash2 className="w-4 h-4" />
             <span>Delete ({selectedCount})</span>
+          </button>
+        )}
+
+        {currentPath !== '/' && onShareFolderClick && (
+          <button
+            onClick={onShareFolderClick}
+            className={`flex items-center space-x-1.5 px-3.5 py-2 font-medium text-sm rounded-xl border transition-all ${
+              isCurrentDirShared
+                ? 'bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border-purple-500/30'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700/60'
+            }`}
+            title={isCurrentDirShared ? 'Manage folder share link' : 'Share this folder'}
+          >
+            <Share2 className="w-4 h-4 text-purple-400" />
+            <span className="hidden md:inline">{isCurrentDirShared ? 'Shared' : 'Share Folder'}</span>
           </button>
         )}
 

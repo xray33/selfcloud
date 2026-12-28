@@ -22,12 +22,12 @@ func TestMigrations(t *testing.T) {
 		t.Fatalf("Migrate failed: %v", err)
 	}
 
-	// Reset migration 5 record under the migration lock so runMigrations exercises it safely
+	// Reset migration 5 & 6 records under the migration lock so runMigrations exercises them safely
 	err = withMigrationLock(sqlDB, func() error {
-		_, _ = sqlDB.Exec("DELETE FROM schema_migrations WHERE version = 5")
+		_, _ = sqlDB.Exec("DELETE FROM schema_migrations WHERE version IN (5, 6)")
 		return runMigrations(sqlDB)
 	})
 	if err != nil {
-		t.Fatalf("Re-running migration 5 failed: %v", err)
+		t.Fatalf("Re-running migrations 5 & 6 failed: %v", err)
 	}
 }

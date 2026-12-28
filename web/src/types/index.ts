@@ -28,16 +28,34 @@ export interface Share {
   token: string;
   path: string;
   is_dir: boolean;
+  include_subdirs: boolean;
   share_url: string;
+  expires_at?: string;
   created_at: string;
 }
 
 export interface PublicShareInfo {
   token: string;
   name: string;
+  is_dir: boolean;
+  include_subdirs: boolean;
+  size: number;
+  mtime: string;
+  content_type: string;
+  expires_at?: string;
+}
+
+export interface PublicShareItem {
+  name: string;
   path: string;
   is_dir: boolean;
   size: number;
   mtime: string;
   content_type: string;
+}
+
+export interface PublicShareFilesResponse {
+  share: PublicShareInfo;
+  current_path: string;
+  items: PublicShareItem[];
 }

@@ -22,14 +22,61 @@ import (
 )
 
 type mockTransactor struct {
-	repo repository.NodeRepository
+	repo      repository.NodeRepository
+	shareRepo repository.ShareRepository
 }
 
 func (m *mockTransactor) WithTx(ctx context.Context, fn func(txRepo *repository.Repositories) error) error {
 	repos := &repository.Repositories{
-		Nodes: m.repo,
+		Nodes:  m.repo,
+		Shares: m.shareRepo,
 	}
 	return fn(repos)
+}
+
+type mockWebDAVShareRepo struct {
+	shares map[string]*domain.Share
+}
+
+func (m *mockWebDAVShareRepo) Create(ctx context.Context, share *domain.Share) error {
+	m.shares[pathutil.NormalizePath(share.Path)] = share
+	return nil
+}
+func (m *mockWebDAVShareRepo) GetByToken(ctx context.Context, token string) (*domain.Share, error) {
+	for _, s := range m.shares {
+		if s.Token == token {
+			return s, nil
+		}
+	}
+	return nil, nil
+}
+func (m *mockWebDAVShareRepo) GetByPath(ctx context.Context, userID int64, path string) (*domain.Share, error) {
+	return m.shares[pathutil.NormalizePath(path)], nil
+}
+func (m *mockWebDAVShareRepo) ListByUserID(ctx context.Context, userID int64) ([]*domain.Share, error) {
+	return nil, nil
+}
+func (m *mockWebDAVShareRepo) DeleteByToken(ctx context.Context, token string, userID int64) error {
+	return nil
+}
+func (m *mockWebDAVShareRepo) DeleteByPath(ctx context.Context, userID int64, path string) (int64, error) {
+	norm := pathutil.NormalizePath(path)
+	if _, ok := m.shares[norm]; ok {
+		delete(m.shares, norm)
+		return 1, nil
+	}
+	return 0, nil
+}
+func (m *mockWebDAVShareRepo) DeleteByPrefix(ctx context.Context, userID int64, pathPrefix string) (int64, error) {
+	norm := pathutil.NormalizePath(pathPrefix)
+	var count int64
+	for p := range m.shares {
+		if norm == "/" || p == norm || strings.HasPrefix(p, norm+"/") {
+			delete(m.shares, p)
+			count++
+		}
+	}
+	return count, nil
 }
 
 type errorNodeRepo struct {
@@ -635,5 +682,65 @@ func TestWebDAVConcurrentPutDeleteConsistency(t *testing.T) {
 		if (node != nil) != onDisk {
 			t.Fatalf("iteration %d: disk/DB divergence: nodeExists=%v, onDisk=%v", i, node != nil, onDisk)
 		}
+	}
+}
+
+func TestWebDAVDeleteAndMoveRevokeShares(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "webdav_share_revoke_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	st, err := storage.NewLocalStorage(tempDir)
+	if err != nil {
+		t.Fatalf("failed to init storage: %v", err)
+	}
+
+	nodeRepo := newMockNodeRepo()
+	shareRepo := &mockWebDAVShareRepo{shares: make(map[string]*domain.Share)}
+	user := &domain.User{ID: 9, Username: "dave"}
+	handler := NewWebDAVHandler(&mockTransactor{repo: nodeRepo, shareRepo: shareRepo}, nodeRepo, st, slog.Default())
+
+	withUser := func(req *http.Request) *http.Request {
+		return req.WithContext(context.WithValue(req.Context(), middleware.UserObjKey, user))
+	}
+
+	// Setup folder + nested file + standalone file
+	_ = st.Mkdir(user.Username, "/docs")
+	_, _ = st.Write(user.Username, "/docs/spec.txt", strings.NewReader("spec"))
+	_, _ = st.Write(user.Username, "/solo.txt", strings.NewReader("solo"))
+	nodeRepo.nodes["/docs"] = &domain.Node{UserID: user.ID, Path: "/docs", ParentPath: "/", Name: "docs", IsDir: true}
+	nodeRepo.nodes["/docs/spec.txt"] = &domain.Node{UserID: user.ID, Path: "/docs/spec.txt", ParentPath: "/docs", Name: "spec.txt"}
+	nodeRepo.nodes["/solo.txt"] = &domain.Node{UserID: user.ID, Path: "/solo.txt", ParentPath: "/", Name: "solo.txt"}
+
+	shareRepo.shares["/docs"] = &domain.Share{Token: "wd_dir", UserID: user.ID, Path: "/docs", IsDir: true}
+	shareRepo.shares["/docs/spec.txt"] = &domain.Share{Token: "wd_nested", UserID: user.ID, Path: "/docs/spec.txt"}
+	shareRepo.shares["/solo.txt"] = &domain.Share{Token: "wd_solo", UserID: user.ID, Path: "/solo.txt"}
+
+	// WebDAV MOVE on directory revokes directory share AND nested file share
+	moveReq := withUser(httptest.NewRequest("MOVE", "/remote.php/webdav/docs", nil))
+	moveReq.Header.Set("Destination", "/remote.php/webdav/docs_renamed")
+	moveW := httptest.NewRecorder()
+	handler.ServeHTTP(moveW, moveReq)
+	if moveW.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for WebDAV MOVE, got %d", moveW.Code)
+	}
+	if shareRepo.shares["/docs"] != nil || shareRepo.shares["/docs/spec.txt"] != nil {
+		t.Fatalf("expected WebDAV MOVE to revoke dir and nested shares")
+	}
+	if shareRepo.shares["/solo.txt"] == nil {
+		t.Fatalf("expected unrelated /solo.txt share to remain")
+	}
+
+	// WebDAV DELETE on file revokes its share
+	delReq := withUser(httptest.NewRequest(http.MethodDelete, "/remote.php/webdav/solo.txt", nil))
+	delW := httptest.NewRecorder()
+	handler.ServeHTTP(delW, delReq)
+	if delW.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for WebDAV DELETE, got %d", delW.Code)
+	}
+	if shareRepo.shares["/solo.txt"] != nil {
+		t.Fatalf("expected WebDAV DELETE to revoke /solo.txt share")
 	}
 }

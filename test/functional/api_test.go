@@ -1,6 +1,7 @@
 package functional
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -108,6 +109,7 @@ func setupTestServer(t *testing.T) (*httptest.Server, func()) {
 	mux.Handle("GET /api/v1/shares", sessionAuthWrapper(http.HandlerFunc(sharesHandler.ListSharesHandler)))
 	mux.Handle("DELETE /api/v1/shares", sessionAuthWrapper(http.HandlerFunc(sharesHandler.RevokeShareHandler)))
 
+	mux.HandleFunc("GET /api/v1/public/shares/files", sharesHandler.PublicShareFilesHandler)
 	mux.HandleFunc("GET /api/v1/public/shares/download", sharesHandler.PublicShareDownloadHandler)
 	mux.HandleFunc("GET /api/v1/public/shares", sharesHandler.PublicShareInfoHandler)
 
@@ -618,6 +620,145 @@ func TestFilesAndSharesAPIWorkflow(t *testing.T) {
 		t.Fatalf("DELETE /api/v1/files failed: %v, status: %d", err, resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+func TestDirectoryShareAndAutoRevocationWorkflow(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	if server == nil {
+		return
+	}
+	defer cleanup()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	anonClient := &http.Client{}
+
+	// Login
+	loginResp, err := client.Post(server.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"username":"testuser","password":"testpassword"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v", err)
+	}
+	loginResp.Body.Close()
+
+	// Create directory structure: /shared_root/top.txt and /shared_root/nested/secret.txt
+	for _, dirPath := range []string{"/shared_root", "/shared_root/nested"} {
+		resp, err := client.Post(server.URL+"/api/v1/files/mkdir", "application/json", strings.NewReader(`{"path":"`+dirPath+`"}`))
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("mkdir %s failed: %v", dirPath, err)
+		}
+		resp.Body.Close()
+	}
+
+	uploadHelper := func(dir, filename, content string) {
+		body := &bytes.Buffer{}
+		writer := multipart.NewWriter(body)
+		_ = writer.WriteField("path", dir)
+		part, _ := writer.CreateFormFile("file", filename)
+		_, _ = part.Write([]byte(content))
+		_ = writer.Close()
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/v1/files/upload", body)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		resp, err := client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload %s/%s failed: %v", dir, filename, err)
+		}
+		resp.Body.Close()
+	}
+	uploadHelper("/shared_root", "top.txt", "top-content")
+	uploadHelper("/shared_root/nested", "secret.txt", "nested-content")
+
+	createShareHelper := func(payload string) string {
+		resp, err := client.Post(server.URL+"/api/v1/shares", "application/json", strings.NewReader(payload))
+		if err != nil || (resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK) {
+			t.Fatalf("create share %s failed: %v, status: %d", payload, err, resp.StatusCode)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Share struct {
+				Token string `json:"token"`
+			} `json:"share"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out.Share.Token
+	}
+
+	// 1. Non-recursive directory share + concurrent nested file share
+	flatToken := createShareHelper(`{"path":"/shared_root","include_subdirs":false}`)
+	fileToken := createShareHelper(`{"path":"/shared_root/top.txt"}`)
+	if flatToken == "" || fileToken == "" || flatToken == fileToken {
+		t.Fatalf("expected distinct tokens for dir and file share: %q vs %q", flatToken, fileToken)
+	}
+
+	// Public listing hides /nested
+	resp, err := anonClient.Get(server.URL + "/api/v1/public/shares/files?token=" + flatToken)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("public dir list failed: %v", err)
+	}
+	listRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(listRaw), "top.txt") || strings.Contains(string(listRaw), "nested") {
+		t.Fatalf("non-recursive listing should show top.txt and hide nested: %s", string(listRaw))
+	}
+
+	// Non-recursive ZIP excludes /nested/secret.txt
+	zipResp, err := anonClient.Get(server.URL + "/api/v1/public/shares/download?token=" + flatToken)
+	if err != nil || zipResp.StatusCode != http.StatusOK {
+		t.Fatalf("non-recursive ZIP download failed: %v", err)
+	}
+	zipBytes, _ := io.ReadAll(zipResp.Body)
+	zipResp.Body.Close()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("failed reading non-recursive ZIP: %v", err)
+	}
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, "nested") || strings.Contains(f.Name, "secret.txt") {
+			t.Fatalf("non-recursive ZIP leaked subdirectory entry: %s", f.Name)
+		}
+	}
+
+	// Revoke flat dir share, recreate with include_subdirs=true
+	revReq, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/shares?token="+flatToken, nil)
+	revResp, _ := client.Do(revReq)
+	revResp.Body.Close()
+
+	recToken := createShareHelper(`{"path":"/shared_root","include_subdirs":true}`)
+
+	// Recursive listing into /nested succeeds and allows downloading /nested/secret.txt
+	subListResp, err := anonClient.Get(server.URL + "/api/v1/public/shares/files?token=" + recToken + "&path=/nested")
+	if err != nil || subListResp.StatusCode != http.StatusOK {
+		t.Fatalf("recursive subdir list failed: %v, status: %d", err, subListResp.StatusCode)
+	}
+	subListRaw, _ := io.ReadAll(subListResp.Body)
+	subListResp.Body.Close()
+	if !strings.Contains(string(subListRaw), "secret.txt") {
+		t.Fatalf("expected secret.txt in /nested listing, got: %s", string(subListRaw))
+	}
+
+	dlResp, err := anonClient.Get(server.URL + "/api/v1/public/shares/download?token=" + recToken + "&path=/nested/secret.txt")
+	if err != nil || dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("nested file download failed: %v", err)
+	}
+	dlContent, _ := io.ReadAll(dlResp.Body)
+	dlResp.Body.Close()
+	if string(dlContent) != "nested-content" {
+		t.Fatalf("unexpected nested file content: %q", string(dlContent))
+	}
+
+	// Renaming /shared_root -> /shared_renamed automatically revokes BOTH recToken and fileToken
+	renResp, err := client.Post(server.URL+"/api/v1/files/rename", "application/json", strings.NewReader(`{"old_path":"/shared_root","new_path":"/shared_renamed"}`))
+	if err != nil || renResp.StatusCode != http.StatusOK {
+		t.Fatalf("rename /shared_root failed: %v", err)
+	}
+	renResp.Body.Close()
+
+	for _, tok := range []string{recToken, fileToken} {
+		checkResp, err := anonClient.Get(server.URL + "/api/v1/public/shares?token=" + tok)
+		if err != nil || checkResp.StatusCode != http.StatusNotFound {
+			t.Errorf("expected 404 after directory rename for token %s, got %d", tok, checkResp.StatusCode)
+		}
+		checkResp.Body.Close()
+	}
 }
 
 func TestOwnCloudSyncClientOAuthWorkflow(t *testing.T) {

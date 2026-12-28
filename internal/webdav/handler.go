@@ -406,6 +406,18 @@ func (h *WebDAVHandler) handlePut(w http.ResponseWriter, r *http.Request, user *
 	}
 }
 
+func revokeWebDAVShares(ctx context.Context, shareRepo repository.ShareRepository, userID int64, relPath string, isDir bool) error {
+	if shareRepo == nil {
+		return nil
+	}
+	if isDir {
+		_, err := shareRepo.DeleteByPrefix(ctx, userID, relPath)
+		return err
+	}
+	_, err := shareRepo.DeleteByPath(ctx, userID, relPath)
+	return err
+}
+
 func (h *WebDAVHandler) deleteNodeMetadata(ctx context.Context, userID int64, relPath string, isDir bool) error {
 	return h.transactor.WithTx(ctx, func(tx *repository.Repositories) error {
 		if isDir {
@@ -416,6 +428,9 @@ func (h *WebDAVHandler) deleteNodeMetadata(ctx context.Context, userID int64, re
 			if err := tx.Nodes.Delete(ctx, userID, relPath); err != nil {
 				return err
 			}
+		}
+		if err := revokeWebDAVShares(ctx, tx.Shares, userID, relPath, isDir); err != nil {
+			return err
 		}
 		return tx.Nodes.TouchAncestors(ctx, userID, relPath)
 	})
@@ -587,6 +602,11 @@ func (h *WebDAVHandler) handleMove(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 
+	if pathutil.NormalizePath(relPath) == pathutil.NormalizePath(destRelPath) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	if err := h.storage.Move(user.Username, relPath, destRelPath); err != nil {
 		h.logger.Error("MOVE storage rename failed", slog.String("old", relPath), slog.String("new", destRelPath), slog.Any("error", err))
 		audit.RecordFailure(r.Context(), "file_move", relPath,
@@ -598,12 +618,7 @@ func (h *WebDAVHandler) handleMove(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 
-	if err := h.transactor.WithTx(r.Context(), func(tx *repository.Repositories) error {
-		if err := tx.Nodes.MovePrefix(r.Context(), user.ID, relPath, destRelPath); err != nil {
-			return err
-		}
-		return tx.Nodes.TouchAncestors(r.Context(), user.ID, relPath, destRelPath)
-	}); err != nil {
+	if err := h.persistMoveMetadata(r.Context(), user.ID, relPath, destRelPath); err != nil {
 		if revertErr := h.storage.Move(user.Username, destRelPath, relPath); revertErr != nil {
 			h.logger.Error("CRITICAL: compensating storage move failed, filesystem and database are out of sync",
 				slog.String("user", user.Username),
@@ -627,6 +642,23 @@ func (h *WebDAVHandler) handleMove(w http.ResponseWriter, r *http.Request, user 
 		slog.String("destination", destRelPath),
 	)
 	w.WriteHeader(http.StatusCreated)
+}
+
+func (h *WebDAVHandler) persistMoveMetadata(ctx context.Context, userID int64, relPath, destRelPath string) error {
+	return h.transactor.WithTx(ctx, func(tx *repository.Repositories) error {
+		if err := tx.Nodes.MovePrefix(ctx, userID, relPath, destRelPath); err != nil {
+			return err
+		}
+		if tx.Shares != nil {
+			if _, err := tx.Shares.DeleteByPrefix(ctx, userID, relPath); err != nil {
+				return err
+			}
+			if _, err := tx.Shares.DeleteByPrefix(ctx, userID, destRelPath); err != nil {
+				return err
+			}
+		}
+		return tx.Nodes.TouchAncestors(ctx, userID, relPath, destRelPath)
+	})
 }
 
 func (h *WebDAVHandler) copyFileBlob(w http.ResponseWriter, r *http.Request, user *domain.User, relPath, destRelPath string) (int64, error) {

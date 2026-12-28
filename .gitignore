@@ -21,3 +21,7 @@ web/.vite/
 # Ansible private inventories (preserve sample template)
 deploy/inventories.local/*
 !deploy/inventories.local/sample/
+
+# Static analises data
+.lake/
+

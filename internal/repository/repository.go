@@ -84,6 +84,8 @@ type ShareRepository interface {
 	GetByPath(ctx context.Context, userID int64, path string) (*domain.Share, error)
 	ListByUserID(ctx context.Context, userID int64) ([]*domain.Share, error)
 	DeleteByToken(ctx context.Context, token string, userID int64) error
+	DeleteByPath(ctx context.Context, userID int64, path string) (int64, error)
+	DeleteByPrefix(ctx context.Context, userID int64, pathPrefix string) (int64, error)
 }
 
 type IdentityRepository interface {

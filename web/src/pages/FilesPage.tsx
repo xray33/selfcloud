@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react'
-import { User, NodeItem } from '../types'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { User, NodeItem, Share } from '../types'
 import { Navbar } from '../components/Navbar'
 import { Breadcrumb } from '../components/Breadcrumb'
 import { ActionToolbar } from '../components/ActionToolbar'
@@ -26,8 +26,9 @@ function getInitialPath(): string {
 
 export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
   const [currentPath, setCurrentPath] = useState(getInitialPath)
+  const [currentNode, setCurrentNode] = useState<NodeItem | null>(null)
   const [items, setItems] = useState<NodeItem[]>([])
-  const [sharedPaths, setSharedPaths] = useState<Set<string>>(new Set())
+  const [sharesByPath, setSharesByPath] = useState<Map<string, Share>>(new Map())
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(false)
@@ -41,11 +42,16 @@ export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
   const [renameTarget, setRenameTarget] = useState<NodeItem | null>(null)
   const [shareTarget, setShareTarget] = useState<NodeItem | null>(null)
 
+  const sharedPaths = useMemo(() => new Set(sharesByPath.keys()), [sharesByPath])
+
   const loadSharesList = useCallback(async () => {
     try {
       const res = await getShares()
-      const pathSet = new Set((res.shares || []).map((s) => s.path))
-      setSharedPaths(pathSet)
+      const nextMap = new Map<string, Share>()
+      for (const s of res.shares || []) {
+        nextMap.set(s.path, s)
+      }
+      setSharesByPath(nextMap)
     } catch {
       // Ignore shares fetch error
     }
@@ -56,6 +62,7 @@ export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
     setError('')
     try {
       const res = await getFiles(path)
+      setCurrentNode(res.node || null)
       setItems(res.items || [])
       setSelectedPaths(new Set())
     } catch (err: any) {
@@ -140,14 +147,14 @@ export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
     const parentPath = oldPath.substring(0, oldPath.lastIndexOf('/')) || '/'
     const newPath = parentPath === '/' ? `/${newName}` : `${parentPath}/${newName}`
     await renamePath(oldPath, newPath)
-    await loadDirectory(currentPath)
+    await Promise.all([loadDirectory(currentPath), loadSharesList()])
   }
 
   const handleDeleteItem = async (item: NodeItem) => {
     if (confirm(`Are you sure you want to delete ${item.name}?`)) {
       try {
         await deletePath(item.path)
-        await loadDirectory(currentPath)
+        await Promise.all([loadDirectory(currentPath), loadSharesList()])
       } catch (err: any) {
         alert(err.message || 'Failed to delete item')
       }
@@ -161,7 +168,7 @@ export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
         for (const p of selectedPaths) {
           await deletePath(p)
         }
-        await loadDirectory(currentPath)
+        await Promise.all([loadDirectory(currentPath), loadSharesList()])
       } catch (err: any) {
         alert(err.message || 'Failed to delete selected items')
       }
@@ -189,10 +196,14 @@ export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
           currentPath={currentPath}
           searchQuery={searchQuery}
           selectedCount={selectedPaths.size}
+          isCurrentDirShared={sharedPaths.has(currentPath)}
           onSearchChange={setSearchQuery}
           onUploadClick={() => setIsUploadOpen(true)}
           onMkdirClick={() => setIsMkdirOpen(true)}
           onDownloadZipClick={handleDownloadCurrentZip}
+          onShareFolderClick={
+            currentNode && currentPath !== '/' ? () => setShareTarget(currentNode) : undefined
+          }
           onDeleteSelectedClick={handleDeleteSelected}
         />
 
@@ -246,10 +257,12 @@ export const FilesPage: React.FC<FilesPageProps> = ({ user, onLogout }) => {
 
       <ShareModal
         item={shareTarget}
+        existingShare={shareTarget ? sharesByPath.get(shareTarget.path) ?? null : null}
         onClose={() => {
           setShareTarget(null)
           loadSharesList()
         }}
+        onShareChanged={loadSharesList}
       />
 
       <SharesModal

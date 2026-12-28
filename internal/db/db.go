@@ -149,6 +149,11 @@ func getMigrations() []migration {
 			description: "Calculate initial sizes for all directory nodes",
 			run:         migrateV5,
 		},
+		{
+			version:     6,
+			description: "Add include_subdirs column and (user_id, path) index to shares table",
+			run:         migrateV6,
+		},
 	}
 }
 
@@ -326,4 +331,26 @@ func migrateV5(db *sql.DB) error {
 		SET d.size = s.total_size;`
 	_, err := db.Exec(query)
 	return err
+}
+
+func migrateV6(db *sql.DB) error {
+	var colExists int
+	checkColQuery := `SELECT COUNT(*) FROM information_schema.COLUMNS 
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'shares' AND COLUMN_NAME = 'include_subdirs'`
+	if err := db.QueryRow(checkColQuery).Scan(&colExists); err == nil && colExists == 0 {
+		if _, err := db.Exec(`ALTER TABLE shares ADD COLUMN include_subdirs TINYINT(1) NOT NULL DEFAULT 0 AFTER is_dir`); err != nil {
+			return fmt.Errorf("failed to add include_subdirs to shares: %w", err)
+		}
+	}
+
+	var idxExists int
+	checkIdxQuery := `SELECT COUNT(*) FROM information_schema.STATISTICS 
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'shares' AND INDEX_NAME = 'idx_shares_user_path'`
+	if err := db.QueryRow(checkIdxQuery).Scan(&idxExists); err == nil && idxExists == 0 {
+		if _, err := db.Exec(`CREATE INDEX idx_shares_user_path ON shares (user_id, path)`); err != nil {
+			return fmt.Errorf("failed to create idx_shares_user_path on shares: %w", err)
+		}
+	}
+
+	return nil
 }

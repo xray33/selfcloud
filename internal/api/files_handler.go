@@ -435,6 +435,18 @@ func (h *FilesHandler) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	writeStatusOK(w)
 }
 
+func revokeNodeShares(ctx context.Context, shareRepo repository.ShareRepository, userID int64, targetPath string, isDir bool) error {
+	if shareRepo == nil {
+		return nil
+	}
+	if isDir {
+		_, err := shareRepo.DeleteByPrefix(ctx, userID, targetPath)
+		return err
+	}
+	_, err := shareRepo.DeleteByPath(ctx, userID, targetPath)
+	return err
+}
+
 func (h *FilesHandler) deleteNodeMetadata(ctx context.Context, userID int64, targetPath string, isDir bool) error {
 	return h.transactor.WithTx(ctx, func(tx *repository.Repositories) error {
 		if isDir {
@@ -445,6 +457,9 @@ func (h *FilesHandler) deleteNodeMetadata(ctx context.Context, userID int64, tar
 			if err := tx.Nodes.Delete(ctx, userID, targetPath); err != nil {
 				return err
 			}
+		}
+		if err := revokeNodeShares(ctx, tx.Shares, userID, targetPath, isDir); err != nil {
+			return err
 		}
 		return tx.Nodes.TouchAncestors(ctx, userID, targetPath)
 	})
@@ -469,10 +484,18 @@ func (h *FilesHandler) RenameHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	oldPath := path.Clean(req.OldPath)
-	newPath := path.Clean(req.NewPath)
+	oldPath := pathutil.NormalizePath(req.OldPath)
+	newPath := pathutil.NormalizePath(req.NewPath)
+	if oldPath == "/" || newPath == "/" {
+		writeJSONError(w, http.StatusBadRequest, "Cannot rename or move root directory")
+		return
+	}
 	if err := pathutil.ValidatePathLength(newPath); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if oldPath == newPath {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "old_path": oldPath, "new_path": newPath})
 		return
 	}
 
@@ -482,12 +505,7 @@ func (h *FilesHandler) RenameHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.transactor.WithTx(r.Context(), func(tx *repository.Repositories) error {
-		if err := tx.Nodes.MovePrefix(r.Context(), user.ID, oldPath, newPath); err != nil {
-			return err
-		}
-		return tx.Nodes.TouchAncestors(r.Context(), user.ID, oldPath, newPath)
-	}); err != nil {
+	if err := h.persistRenameMetadata(r.Context(), user.ID, oldPath, newPath); err != nil {
 		if revertErr := h.storage.Move(user.Username, newPath, oldPath); revertErr != nil {
 			h.logger.Error("CRITICAL: compensating storage move failed, filesystem and database are out of sync",
 				slog.String("user", user.Username),
@@ -503,6 +521,23 @@ func (h *FilesHandler) RenameHandler(w http.ResponseWriter, r *http.Request) {
 
 	audit.Record(r.Context(), "api_rename", oldPath, fmt.Sprintf("User %q renamed %q to %q", user.Username, oldPath, newPath))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "old_path": oldPath, "new_path": newPath})
+}
+
+func (h *FilesHandler) persistRenameMetadata(ctx context.Context, userID int64, oldPath, newPath string) error {
+	return h.transactor.WithTx(ctx, func(tx *repository.Repositories) error {
+		if err := tx.Nodes.MovePrefix(ctx, userID, oldPath, newPath); err != nil {
+			return err
+		}
+		if tx.Shares != nil {
+			if _, err := tx.Shares.DeleteByPrefix(ctx, userID, oldPath); err != nil {
+				return err
+			}
+			if _, err := tx.Shares.DeleteByPrefix(ctx, userID, newPath); err != nil {
+				return err
+			}
+		}
+		return tx.Nodes.TouchAncestors(ctx, userID, oldPath, newPath)
+	})
 }
 
 // DownloadHandler streams a single file download.
@@ -620,11 +655,12 @@ func (h *FilesHandler) streamZipNodes(ctx context.Context, user *domain.User, ta
 const maxZipRecursionDepth = 64
 
 type zipDirContext struct {
-	ctx     context.Context
-	user    *domain.User
-	zw      *zip.Writer
-	h       *FilesHandler
-	visited map[string]bool
+	ctx       context.Context
+	user      *domain.User
+	zw        *zip.Writer
+	h         *FilesHandler
+	visited   map[string]bool
+	recursive bool
 }
 
 func (z *zipDirContext) addRecursive(currentPath, zipPrefix string, depth int) error {
@@ -661,6 +697,9 @@ func (z *zipDirContext) addRecursive(currentPath, zipPrefix string, depth int) e
 
 func (z *zipDirContext) addZipChild(child *domain.Node, zipEntryPath string, depth int) error {
 	if child.IsDir {
+		if !z.recursive {
+			return nil
+		}
 		if _, err := z.zw.Create(zipEntryPath + "/"); err != nil {
 			return err
 		}
@@ -670,12 +709,17 @@ func (z *zipDirContext) addZipChild(child *domain.Node, zipEntryPath string, dep
 }
 
 func (h *FilesHandler) addFolderToZip(ctx context.Context, user *domain.User, folderPath string, zw *zip.Writer) error {
+	return h.addFolderToZipWithOptions(ctx, user, folderPath, zw, true)
+}
+
+func (h *FilesHandler) addFolderToZipWithOptions(ctx context.Context, user *domain.User, folderPath string, zw *zip.Writer, recursive bool) error {
 	zCtx := &zipDirContext{
-		ctx:     ctx,
-		user:    user,
-		zw:      zw,
-		h:       h,
-		visited: make(map[string]bool),
+		ctx:       ctx,
+		user:      user,
+		zw:        zw,
+		h:         h,
+		visited:   make(map[string]bool),
+		recursive: recursive,
 	}
 
 	if folderPath == "/" {

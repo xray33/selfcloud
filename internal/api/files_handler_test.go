@@ -31,7 +31,8 @@ func TestFilesHandlerOperations(t *testing.T) {
 	}
 
 	nodeRepo := &mockNodeRepo{nodes: make(map[string]*domain.Node)}
-	repos := &repository.Repositories{Nodes: nodeRepo}
+	shareRepo := &mockShareRepo{shares: make(map[string]*domain.Share)}
+	repos := &repository.Repositories{Nodes: nodeRepo, Shares: shareRepo}
 	tx := &mockTransactor{repos: repos}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -250,6 +251,75 @@ func TestFilesHandlerOperations(t *testing.T) {
 		handler.RenameHandler(w, req)
 		if w.Code != http.StatusInternalServerError {
 			t.Fatalf("expected 500 when MovePrefix fails, got %d", w.Code)
+		}
+	})
+
+	t.Run("Delete and Rename automatically revoke affected shares", func(t *testing.T) {
+		// Setup /shared_dir, /shared_dir/a.txt, /shared_dir/b.txt
+		nodeRepo.nodes["/shared_dir"] = &domain.Node{UserID: 1, Path: "/shared_dir", Name: "shared_dir", IsDir: true}
+		nodeRepo.nodes["/shared_dir/a.txt"] = &domain.Node{UserID: 1, Path: "/shared_dir/a.txt", ParentPath: "/shared_dir", Name: "a.txt", IsDir: false}
+		nodeRepo.nodes["/shared_dir/b.txt"] = &domain.Node{UserID: 1, Path: "/shared_dir/b.txt", ParentPath: "/shared_dir", Name: "b.txt", IsDir: false}
+		_ = st.Mkdir(user.Username, "/shared_dir")
+		_, _ = st.Write(user.Username, "/shared_dir/a.txt", bytes.NewReader([]byte("a")))
+		_, _ = st.Write(user.Username, "/shared_dir/b.txt", bytes.NewReader([]byte("b")))
+
+		shareRepo.shares["/shared_dir"] = &domain.Share{Token: "tok_dir", UserID: 1, Path: "/shared_dir", IsDir: true}
+		shareRepo.shares["/shared_dir/a.txt"] = &domain.Share{Token: "tok_a", UserID: 1, Path: "/shared_dir/a.txt", IsDir: false}
+		shareRepo.shares["/shared_dir/b.txt"] = &domain.Share{Token: "tok_b", UserID: 1, Path: "/shared_dir/b.txt", IsDir: false}
+
+		// Deleting /shared_dir/a.txt revokes only tok_a, keeping tok_dir and tok_b
+		delFileReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files?path=/shared_dir/a.txt", nil)
+		delFileReq = delFileReq.WithContext(middleware.WithUser(delFileReq.Context(), user))
+		delFileW := httptest.NewRecorder()
+		handler.DeleteHandler(delFileW, delFileReq)
+		if delFileW.Code != http.StatusOK {
+			t.Fatalf("expected 200 deleting file, got %d", delFileW.Code)
+		}
+		if shareRepo.shares["/shared_dir/a.txt"] != nil {
+			t.Fatalf("expected share for deleted file /shared_dir/a.txt to be revoked")
+		}
+		if shareRepo.shares["/shared_dir"] == nil || shareRepo.shares["/shared_dir/b.txt"] == nil {
+			t.Fatalf("expected sibling and parent dir shares to remain intact")
+		}
+
+		// No-op rename keeps share intact
+		noopBody, _ := json.Marshal(RenameRequest{OldPath: "/shared_dir/b.txt", NewPath: "/shared_dir/b.txt"})
+		noopReq := httptest.NewRequest(http.MethodPost, "/api/v1/files/rename", bytes.NewReader(noopBody))
+		noopReq = noopReq.WithContext(middleware.WithUser(noopReq.Context(), user))
+		noopW := httptest.NewRecorder()
+		handler.RenameHandler(noopW, noopReq)
+		if noopW.Code != http.StatusOK || shareRepo.shares["/shared_dir/b.txt"] == nil {
+			t.Fatalf("expected no-op rename to preserve share")
+		}
+
+		// Renaming /shared_dir to /moved_dir revokes BOTH /shared_dir and nested /shared_dir/b.txt shares
+		renDirBody, _ := json.Marshal(RenameRequest{OldPath: "/shared_dir", NewPath: "/moved_dir"})
+		renDirReq := httptest.NewRequest(http.MethodPost, "/api/v1/files/rename", bytes.NewReader(renDirBody))
+		renDirReq = renDirReq.WithContext(middleware.WithUser(renDirReq.Context(), user))
+		renDirW := httptest.NewRecorder()
+		handler.RenameHandler(renDirW, renDirReq)
+		if renDirW.Code != http.StatusOK {
+			t.Fatalf("expected 200 renaming dir, got %d: %s", renDirW.Code, renDirW.Body.String())
+		}
+		if shareRepo.shares["/shared_dir"] != nil || shareRepo.shares["/shared_dir/b.txt"] != nil {
+			t.Fatalf("expected dir rename to revoke dir share and nested shares")
+		}
+
+		// Deleting a shared directory revokes both dir share and nested file share
+		nodeRepo.nodes["/del_shared_dir"] = &domain.Node{UserID: 1, Path: "/del_shared_dir", Name: "del_shared_dir", IsDir: true}
+		nodeRepo.nodes["/del_shared_dir/inner.txt"] = &domain.Node{UserID: 1, Path: "/del_shared_dir/inner.txt", ParentPath: "/del_shared_dir", Name: "inner.txt"}
+		shareRepo.shares["/del_shared_dir"] = &domain.Share{Token: "tok_d2", UserID: 1, Path: "/del_shared_dir", IsDir: true}
+		shareRepo.shares["/del_shared_dir/inner.txt"] = &domain.Share{Token: "tok_i2", UserID: 1, Path: "/del_shared_dir/inner.txt"}
+
+		delDirReq := httptest.NewRequest(http.MethodDelete, "/api/v1/files?path=/del_shared_dir", nil)
+		delDirReq = delDirReq.WithContext(middleware.WithUser(delDirReq.Context(), user))
+		delDirW := httptest.NewRecorder()
+		handler.DeleteHandler(delDirW, delDirReq)
+		if delDirW.Code != http.StatusOK {
+			t.Fatalf("expected 200 deleting dir, got %d", delDirW.Code)
+		}
+		if shareRepo.shares["/del_shared_dir"] != nil || shareRepo.shares["/del_shared_dir/inner.txt"] != nil {
+			t.Fatalf("expected deleting shared directory to revoke dir and nested shares")
 		}
 	})
 }
